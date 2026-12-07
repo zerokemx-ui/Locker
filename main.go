@@ -1,6 +1,7 @@
 //go:build windows
 
-// Locker - 離座鎖定鍵盤滑鼠，亂動就全螢幕大字 + 警報聲。
+// Locker - 離座鎖定鍵盤滑鼠，亂動就全螢幕大字 + 警報聲；
+// 警報觸發後自動進入 Windows 鎖定畫面，需電腦主人密碼解鎖才會停止警報。
 // 只用 Go 標準庫的 syscall，無第三方相依。
 package main
 
@@ -20,6 +21,7 @@ var (
 	user32   = syscall.NewLazyDLL("user32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
+	wtsapi32 = syscall.NewLazyDLL("wtsapi32.dll")
 
 	pSetHook      = user32.NewProc("SetWindowsHookExW")
 	pCallNext     = user32.NewProc("CallNextHookEx")
@@ -46,6 +48,11 @@ var (
 	pLoadCursor   = user32.NewProc("LoadCursorW")
 	pEnumMon      = user32.NewProc("EnumDisplayMonitors")
 	pSetDPIAware  = user32.NewProc("SetProcessDPIAware")
+	pLockWS       = user32.NewProc("LockWorkStation")
+	pBlockCreate  = user32.NewProc("ShutdownBlockReasonCreate")
+	pBlockDestroy = user32.NewProc("ShutdownBlockReasonDestroy")
+
+	pWTSRegister = wtsapi32.NewProc("WTSRegisterSessionNotification")
 
 	pGetModule  = kernel32.NewProc("GetModuleHandleW")
 	pBeep       = kernel32.NewProc("Beep")
@@ -61,11 +68,15 @@ var (
 )
 
 const (
-	wmTimer   = 0x0113
-	wmPaint   = 0x000F
-	wmErase   = 0x0014
-	wmAppShow = 0x8001
-	wmAppHide = 0x8002
+	wmTimer           = 0x0113
+	wmPaint           = 0x000F
+	wmErase           = 0x0014
+	wmAppShow         = 0x8001
+	wmAppHide         = 0x8002
+	wmQueryEndSession = 0x0011
+	wmSessionChange   = 0x02B1 // WM_WTSSESSION_CHANGE
+	wtsSessionLock    = 0x7
+	wtsSessionUnlock  = 0x8
 )
 
 type point struct{ x, y int32 }
@@ -122,6 +133,7 @@ type hotkey struct {
 type config struct {
 	lock, exit hotkey
 	grace      time.Duration
+	osLock     time.Duration // 警報後幾秒進入 Windows 鎖定畫面；<0 表示關閉
 	lines      []string
 }
 
@@ -169,11 +181,13 @@ const defaultINI = "# Locker 設定檔（請存成 UTF-8）。修改後，下次
 	"exit_hotkey=Ctrl+Alt+F12\r\n" +
 	"# 鎖定後幾秒內的動作會被忽略（給你手離開鍵盤滑鼠的時間）\r\n" +
 	"grace_seconds=2\r\n" +
+	"# 警報響起後幾秒自動進入 Windows 鎖定畫面（要你的密碼／PIN 解鎖，解鎖後警報才停）。設 -1 關閉此功能\r\n" +
+	"auto_os_lock_seconds=2\r\n" +
 	"# 警告大字，多行用 | 分隔\r\n" +
 	"text=亂動別人電腦！！|找死！！！\r\n"
 
 func loadConfig(path string) *config {
-	c := &config{grace: 2 * time.Second, lines: []string{"亂動別人電腦！！", "找死！！！"}}
+	c := &config{grace: 2 * time.Second, osLock: 2 * time.Second, lines: []string{"亂動別人電腦！！", "找死！！！"}}
 	c.lock, _ = parseHotkey("Ctrl+Alt+F9")
 	c.exit, _ = parseHotkey("Ctrl+Alt+F12")
 	b, err := os.ReadFile(path)
@@ -205,6 +219,14 @@ func loadConfig(path string) *config {
 			if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
 				c.grace = time.Duration(n * float64(time.Second))
 			}
+		case "auto_os_lock_seconds":
+			if n, err := strconv.ParseFloat(v, 64); err == nil {
+				if n < 0 {
+					c.osLock = -1
+				} else {
+					c.osLock = time.Duration(n * float64(time.Second))
+				}
+			}
 		case "text":
 			if v != "" {
 				c.lines = strings.Split(v, "|")
@@ -217,14 +239,18 @@ func loadConfig(path string) *config {
 // ---------- 狀態 ----------
 
 var (
-	cfg        atomic.Pointer[config]
-	cfgPath    string
-	locked     int32
-	alarming   int32
-	graceUntil atomic.Int64 // unix nano
-	alarmHwnd  atomic.Uintptr
-	pressed    [256]bool
-	flash      bool
+	cfg         atomic.Pointer[config]
+	cfgPath     string
+	locked      int32
+	alarming    int32
+	graceUntil  atomic.Int64 // unix nano
+	alarmHwnd   atomic.Uintptr
+	pressed     [256]bool
+	flash       bool
+	alarmStart  atomic.Int64 // 警報開始時間 unix nano
+	lastLockTry int64        // 上次呼叫 LockWorkStation（只在警告視窗執行緒存取）
+	sessLocked  int32        // Windows 工作階段目前是否在鎖定畫面
+	resetKeys   int32        // 解鎖後請鍵盤 hook 清掉殘留的按鍵狀態
 )
 
 func (h hotkey) matches(vk uint32) bool {
@@ -265,6 +291,7 @@ func triggerAlarm() {
 		return
 	}
 	if atomic.CompareAndSwapInt32(&alarming, 0, 1) {
+		alarmStart.Store(time.Now().UnixNano())
 		if h := alarmHwnd.Load(); h != 0 {
 			pPostMessage.Call(h, wmAppShow, 0, 0)
 		}
@@ -285,6 +312,9 @@ func kbProc(nCode, wParam, lParam uintptr) uintptr {
 	}
 	down := wParam == 0x100 || wParam == 0x104
 	up := wParam == 0x101 || wParam == 0x105
+	if atomic.CompareAndSwapInt32(&resetKeys, 1, 0) {
+		pressed = [256]bool{}
+	}
 	vk := k.vk & 0xFF
 	repeat := pressed[vk]
 	if down {
@@ -336,12 +366,39 @@ func wndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 		vx, vy, vw, vh := metric(76), metric(77), metric(78), metric(79)
 		pSetWinPos.Call(hwnd, ^uintptr(0), uintptr(vx), uintptr(vy), uintptr(vw), uintptr(vh), 0x40)
 		pSetTimer.Call(hwnd, 1, 250, 0)
+		// 有人從 Ctrl+Alt+Del 按登出時，Windows 會顯示「Locker 正在阻止登出」
+		pBlockCreate.Call(hwnd, uintptr(unsafe.Pointer(u16("警報中：請由電腦主人解鎖"))))
 		return 0
 	case wmAppHide:
 		pKillTimer.Call(hwnd, 1)
 		pShowWindow.Call(hwnd, 0)
+		pBlockDestroy.Call(hwnd)
+		return 0
+	case wmQueryEndSession:
+		if atomic.LoadInt32(&alarming) == 1 {
+			return 0 // 警報中拒絕登出／關機（使用者仍可選「強制登出」）
+		}
+		return 1
+	case wmSessionChange:
+		switch wParam {
+		case wtsSessionLock:
+			atomic.StoreInt32(&sessLocked, 1)
+			// 進入 Windows 鎖定畫面後放開鍵鼠封鎖，確保主人能輸入密碼；警報聲持續
+			atomic.StoreInt32(&locked, 0)
+		case wtsSessionUnlock:
+			atomic.StoreInt32(&sessLocked, 0)
+			atomic.StoreInt32(&resetKeys, 1)
+			if atomic.CompareAndSwapInt32(&alarming, 1, 0) {
+				pKillTimer.Call(hwnd, 1)
+				pShowWindow.Call(hwnd, 0)
+				pBlockDestroy.Call(hwnd)
+			}
+			atomic.StoreInt32(&locked, 0)
+			releaseModifiers()
+		}
 		return 0
 	case wmTimer:
+		tryOSLock()
 		flash = !flash
 		pSetWinPos.Call(hwnd, ^uintptr(0), 0, 0, 0, 0, 0x13) // NOMOVE|NOSIZE|NOACTIVATE，維持最上層
 		pInvalidate.Call(hwnd, 0, 0)
@@ -354,6 +411,20 @@ func wndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	}
 	r, _, _ := pDefWindow.Call(hwnd, m, wParam, lParam)
 	return r
+}
+
+// 警報後到時間就進 Windows 鎖定畫面；若被 Ctrl+Alt+Del 畫面擋住而失敗，每秒重試
+func tryOSLock() {
+	c := cfg.Load()
+	if c.osLock < 0 || atomic.LoadInt32(&alarming) == 0 || atomic.LoadInt32(&sessLocked) == 1 {
+		return
+	}
+	now := time.Now().UnixNano()
+	if now < alarmStart.Load()+int64(c.osLock) || now-lastLockTry < int64(time.Second) {
+		return
+	}
+	lastLockTry = now
+	pLockWS.Call()
 }
 
 // 列舉所有螢幕的範圍（虛擬桌面座標）
@@ -431,6 +502,7 @@ func alarmWindowThread() {
 	// WS_EX_TOPMOST|TOOLWINDOW|NOACTIVATE，WS_POPUP
 	hwnd, _, _ := pCreateWindow.Call(0x08000088, uintptr(unsafe.Pointer(cls)), 0, 0x80000000, 0, 0, 100, 100, 0, 0, inst, 0)
 	alarmHwnd.Store(hwnd)
+	pWTSRegister.Call(hwnd, 0) // NOTIFY_FOR_THIS_SESSION：接收鎖定／解鎖通知
 	var m msg
 	for {
 		r, _, _ := pGetMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
